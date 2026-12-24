@@ -1,0 +1,72 @@
+name: build
+# 打包成 Windows 可以直接點開的程式，實際跑一首歌驗證；推上 main 且版本號是新的，就發佈到 Releases。
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['README.md', 'assets/screenshot.png']
+permissions:
+  contents: write
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  PYTHONUTF8: 1
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12', cache: pip}
+      - run: pip install -q -r requirements.txt pyinstaller pillow
+      - run: python -W ignore -m unittest discover tests
+      - run: pyinstaller --noconfirm --log-level WARN packaging/KTVGenerator.spec
+      - name: tools
+        shell: bash
+        env: {GH_TOKEN: '${{ github.token }}'}
+        run: |
+          mkdir -p dl dist/KTVGenerator/tools
+          gh release download -R yt-dlp/yt-dlp -p yt-dlp.exe -D dist/KTVGenerator/tools
+          gh release download -R denoland/deno -p deno-x86_64-pc-windows-msvc.zip -D dl
+          7z x -y dl/deno-x86_64-pc-windows-msvc.zip -odist/KTVGenerator/tools > /dev/null
+          name=$(gh release view latest -R BtbN/FFmpeg-Builds --json assets --jq '.assets[].name' | grep -E '^ffmpeg-n[0-9.]+-latest-win64-lgpl-shared-' | sort -V | tail -1)
+          echo "ffmpeg: $name"
+          gh release download latest -R BtbN/FFmpeg-Builds -p "$name" -D dl
+          7z x -y "dl/$name" -off > /dev/null
+          cp ff/*/bin/*.dll ff/*/bin/ffmpeg.exe ff/*/bin/ffprobe.exe dist/KTVGenerator/tools/
+          cp ff/*/LICENSE.txt dist/KTVGenerator/tools/FFMPEG-LICENSE.txt
+          cp THIRD_PARTY.md packaging/使用說明.txt dist/KTVGenerator/
+          du -sh dist/KTVGenerator dist/KTVGenerator/tools; du -s dist/KTVGenerator/_internal/* | sort -n | tail -12
+      - run: 7z a -tzip -mx=7 KTVGenerator-Windows.zip ./dist/KTVGenerator | Select-Object -Last 3
+      - uses: actions/upload-artifact@v4
+        with: {name: package, path: KTVGenerator-Windows.zip, compression-level: 0, retention-days: 3}
+  try:
+    needs: build
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix: {level: [fast, standard, fine]}
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: src}
+      - uses: actions/download-artifact@v4
+        with: {name: package}
+      # 路徑刻意放中文和空白；清掉 PATH 裡的 Python、Node、ffmpeg，確認程式不靠它們
+      - run: 7z x KTVGenerator-Windows.zip "-oC:\測試 資料夾" | Select-Object -Last 2
+      - run: python src/tests/ci/try_package.py "C:\測試 資料夾\KTVGenerator" ${{ matrix.level }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: 'shots-${{ matrix.level }}', path: '*.png', retention-days: 3, if-no-files-found: ignore}
+  release:
+    needs: try
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    env: {GH_TOKEN: '${{ github.token }}'}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: package}
+      - run: |
+          v=v$(python3 -c "import re;print(re.search(r'\"([\d.]+)\"',open('ktv/__init__.py',encoding='utf-8').read().split('__version__')[1]).group(1))")
+          if gh release view "$v" >/dev/null 2>&1; then echo "$v already released"; exit 0; fi
+          gh release create "$v" KTVGenerator-Windows.zip --target "$GITHUB_SHA" --title "KTV 伴奏產生器 $v" --notes-file packaging/RELEASE_NOTES.md

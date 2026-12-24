@@ -1,5 +1,12 @@
-yt-dlp
-yt-dlp-ejs
+torch==2.8.0
+torchaudio==2.8.0
+numpy>=1.26,<3
 demucs==4.0.1
-faster-whisper
-opencc-python-reimplemented
+customtkinter>=5.2.2
+yt-dlp[default]
+opencc-python-reimplemented==0.1.7
+pypinyin>=0.53
+janome>=0.5
+taibun>=1.1.8
+ToJyutping>=3.2
+anyascii>=0.3.2
