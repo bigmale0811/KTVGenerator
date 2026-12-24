@@ -1,0 +1,9 @@
+venv/
+models/
+output/
+__pycache__/
+*.pyc
+*.mp3
+*.m4a
+*.wav
+*.lrc
