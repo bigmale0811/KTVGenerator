@@ -7,6 +7,7 @@ import urllib.request
 
 from .paths import MODEL_DIR, UserError
 
+MIRROR = "https://github.com/nomadkaraoke/python-audio-separator/releases/download/model-configs/"
 MODELS = {
     # 名稱: (網址清單，前面的抓不到就換下一個, 約略 MB, sha256 開頭；沒有公布就 None)
     "htdemucs_ft_vocals": (["https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/04573f0d-f3cf25b2.th"], 84,
@@ -14,7 +15,20 @@ MODELS = {
     "mel_roformer": (["https://huggingface.co/KimberleyJSN/melbandroformer/resolve/main/MelBandRoformer.ckpt",
                       "https://github.com/nomadkaraoke/python-audio-separator/releases/download/model-configs/"
                       "vocals_mel_band_roformer.ckpt"], 913, "87201f4d"),
+    # 只去主唱、留下和聲（anvuew，GPL-3.0）
+    "lead": (["https://huggingface.co/anvuew/karaoke_bs_roformer/resolve/main/bs_roformer_karaoke_anvuew.ckpt",
+              MIRROR + "bs_roformer_karaoke_anvuew.ckpt"], 205, "206d0475"),
+    # 把人聲分成男聲、女聲（aufr33）
+    "male_female": ([MIRROR + "bs_roformer_male_female_by_aufr33_sdr_7.2889.ckpt"], 527, "3cf11736"),
     "mms_fa": (["https://dl.fbaipublicfiles.com/mms/torchaudio/ctc_alignment_mling_uroman/model.pt"], 1262, None),
+}
+
+
+# 去人聲模型的結構: (類別, 參數, 一次處理的取樣數)
+NETS = {
+    "mel_roformer": ("MelBandRoformer", {}, 352800),
+    "lead": ("BSRoformer", dict(dim=256, depth=12, hop=512), 640000),
+    "male_female": ("BSRoformer", dict(dim=384, depth=8, stems=2), 352800),   # 輸出順序：男、女
 }
 
 

@@ -10,7 +10,7 @@ from . import align, lyrics
 from .paths import UserError, run, safe_name, tool
 
 SR = 44100
-VOCAL_TAG, INST_TAG = "(有人聲)", "(無人聲)"
+VOCAL_TAG = "(有人聲)"
 
 
 def read_wav(path):
@@ -159,28 +159,31 @@ class Job:
         from . import separate
         mix = read_wav(self.p("song.wav"))
         self.stage("separate", 0, "")
-        t0 = [None]
 
         def progress(x):
-            now = time.time()
-            t0[0] = t0[0] or now
             self.stage("separate", x)
         start = time.time()
-        dl = [0.0]
+        waited, last = [0.0], [None]
         down = self.downloading("separate", "去人聲模型")
 
-        def on_dl(d, t):
+        def on_dl(d, t):                    # 下載模型的時間不算進速度
+            now = time.time()
+            if last[0] and now - last[0] < 10:
+                waited[0] += now - last[0]
+            last[0] = now
             down(d, t)
-            dl[0] = time.time()
-        voc = separate.separate(mix, self.o["level"], progress, on_dl)
-        spent = time.time() - max(start, dl[0])
-        self.state["speed"] = round(spent / self.state["duration"], 3)
+        gone, voc = separate.split(mix, self.o["level"], self.o.get("remove", "all"), progress, on_dl)
+        self.state["speed"] = round((time.time() - start - waited[0]) / self.state["duration"], 3)
         self.state["device"] = separate.pick_device()
         write_wav(self.p("vocals.wav"), voc)
-        write_wav(self.p("inst.wav"), mix - voc)
+        write_wav(self.p("inst.wav"), mix - gone)
         for old in ("emissions.npy",):
             if os.path.exists(self.p(old)):
                 os.remove(self.p(old))
+
+    def inst_tag(self):
+        from .separate import REMOVE
+        return REMOVE[self.o.get("remove", "all")]["tag"]
 
     def target(self, tag, ext):
         return os.path.join(self.o["out"], "%s %s.%s" % (self.state["name"], tag, ext))
@@ -190,7 +193,7 @@ class Job:
         os.makedirs(self.o["out"], exist_ok=True)
         s = self.state
         fmt = self.o.get("format", "mp3")
-        a, b = self.target(VOCAL_TAG, fmt), self.target(INST_TAG, fmt)
+        a, b = self.target(VOCAL_TAG, fmt), self.target(self.inst_tag(), fmt)
         try:
             encode(self.p("song.wav"), a, s["title"], s["artist"], fmt)
             self.stage("export", 0.5)
@@ -198,6 +201,7 @@ class Job:
         except PermissionError:
             raise UserError("寫不進輸出檔，可能正被播放器開著。請關掉播放器後再試。")
         os.remove(self.p("inst.wav"))
+        os.remove(self.p("song.wav"))       # 換歌詞只需要 vocals.wav，一次排很多首時省空間
         s["files"].update(vocal=a, inst=b)
         self.emit({"files": s["files"]})
         self.save()
@@ -242,7 +246,7 @@ class Job:
         self.emit({"log": "選用 %s（%s）" % (c["label"], status)})
         texts = [t for _, t in c["lines"]]
         body = align.to_lrc(texts, times, s["title"], s["artist"])
-        for key, tag in (("lrc_vocal", VOCAL_TAG), ("lrc_inst", INST_TAG)):
+        for key, tag in (("lrc_vocal", VOCAL_TAG), ("lrc_inst", self.inst_tag())):
             path = self.target(tag, "lrc")
             with open(path, "w", encoding="utf-8", newline="\n") as f:
                 f.write(body)

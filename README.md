@@ -3,7 +3,7 @@
 貼上 YouTube 網址，做出可以跟著唱的檔案：
 
 - `歌名 (有人聲).mp3`：原曲
-- `歌名 (無人聲).mp3`：去掉人聲的伴奏
+- `歌名 (無人聲).mp3`：去掉人聲的伴奏。也可以選擇留下和聲（只去主唱），或對唱歌只去男聲、只去女聲
 - 兩個同名的 `.lrc`：對好時間的歌詞，播放器會自動配對
 
 全部在自己的電腦上算，不用上傳歌曲。僅供個人練唱使用，請勿散布產出的檔案。
@@ -14,9 +14,29 @@
 
 1. 到 [Releases](../../releases/latest) 下載 `KTVGenerator-Windows.zip`，解壓縮。
 2. 點兩下 `KTVGenerator.exe`。第一次若跳出「Windows 已保護您的電腦」，按「其他資訊」→「仍要執行」。
-3. 貼上網址，選精細度，按「開始」。
+3. 貼上網址，選要去掉什麼、選精細度，按「開始」。一次可以貼好幾個網址，或邊做邊加，會排在右邊的清單一首一首做；其中一首失敗會跳過，其他照做。
 
 不用另外安裝 Python、ffmpeg 或 Node。第一次會下載模型（約 2.2 GB），之後不用再下載。
+
+## 更新
+
+1.1.0 起，開程式時會看有沒有新版，有的話上面會出現一條通知。按「更新」只下載有變的部分，每個檔案核對過 SHA-256 才換上；換到一半失敗會自動還原。歌曲、設定和模型不在程式資料夾裡，不會動到。1.0.0 沒有這個功能，要手動換一次完整的檔案，模型不用重抓。
+
+## 要去掉什麼
+
+| 選項 | 適合 | 4 分鐘的歌要多久（標準） | 記憶體 |
+|---|---|---|---|
+| 全部人聲 | 一般練唱 | 5～10 分鐘 | 約 3.5 GB |
+| 只去主唱 | 想留下後面的和聲 | 約 9 分鐘 | 約 4 GB |
+| 只去男聲、只去女聲 | 男女對唱，留下對方的聲音 | 20～25 分鐘 | 約 4 GB |
+
+實測（已知每一軌的測試混音，在 GitHub 的 Windows 機器上量）：
+
+- **只去主唱：** 主唱小聲 29 dB（精細 35 dB），幾乎聽不到；和聲與音樂只差 0.2 dB。測試用的是 22 句合成的國語歌聲，和聲疊在高低三、四個半音。
+- **只去男聲、只去女聲：** VocalSet 的真人歌手，11 組男女輪流唱、再同時唱同一首。一般音域的組合，要去掉的那個人小聲 17～43 dB，另一個人幾乎不變，兩人同時唱時也一樣；其中一組男生單獨唱時只小聲 6 dB。男生用接近女生的高音唱時（3 組）會認錯，幾乎去不掉。
+- 都還沒有用真正發行的華語對唱歌曲量過。
+
+第一次用這些選項會多下載模型：只去主唱 205 MB，只去男聲或女聲 527 MB。
 
 ## 精細度
 
@@ -53,7 +73,7 @@ pip install -r requirements.txt
 python karaoke.py "<YouTube 網址 | 歌名 | 本機音檔>" --level standard
 ```
 
-常用參數：`--level fast|standard|fine`、`--format mp3|m4a`、`--out 資料夾`、`--title`、`--artist`、`--lyrics-file 歌詞.txt`、`--no-lyrics`。
+常用參數：`--level fast|standard|fine`、`--remove all|lead|male|female`、`--format mp3|m4a`、`--out 資料夾`、`--title`、`--artist`、`--lyrics-file 歌詞.txt`、`--no-lyrics`。
 
 舊版的 `--whisper`、`--lang`（聽寫歌詞）和 `--keep-vocals` 已移除。
 
@@ -61,15 +81,17 @@ python karaoke.py "<YouTube 網址 | 歌名 | 本機音檔>" --level standard
 
 | 檔案 | 內容 |
 |---|---|
-| `KTVGenerator.py` | 入口 |
+| `KTVGenerator.py`、`ktv/start.py` | 入口 |
 | `ktv/gui.py` | 介面 |
 | `ktv/worker.py`、`ktv/pipeline.py` | 背景工作與整條流程 |
 | `ktv/download.py` | yt-dlp 下載，失敗時自動更新 yt-dlp 再試一次 |
 | `ktv/separate.py`、`ktv/roformer.py` | 去人聲 |
 | `ktv/lyrics.py` | 找歌詞、整理歌詞 |
 | `ktv/romanize.py`、`ktv/align.py` | 歌詞轉拼音、對時間 |
-| `tests/` | `python -m unittest discover tests`；`tests/ci` 是打包後在 GitHub 的 Windows 上實跑一首歌 |
+| `ktv/update.py`、`ktv_swap.py` | 程式內更新：比對清單、下載、換檔與還原 |
+| `packaging/` | 打包設定；`requirements.lock`、`tools.txt` 固定所有版本，`make_update.py` 產生更新用的分批檔 |
+| `tests/` | `python -m unittest discover tests`；`tests/ci` 是打包後在 GitHub 的 Windows 上實跑一首歌、實際更新一次 |
 
-推上 `main` 會自動打包並實跑一首歌；`ktv/__init__.py` 的版本號是新的，就會發佈到 Releases。
+推上 `main` 會自動打包並實跑；`ktv/__init__.py` 的版本號是新的，就會發佈到 Releases。
 
 第三方元件與授權見 [THIRD_PARTY.md](THIRD_PARTY.md)。設定、模型和暫存檔放在 `%LOCALAPPDATA%\KTVGenerator`。

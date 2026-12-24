@@ -10,7 +10,7 @@ import sys
 import tempfile
 
 from ktv import paths
-from ktv.separate import LEVELS
+from ktv.separate import LEVELS, REMOVE
 
 STAGE = {"download": "下載", "lyrics": "找歌詞", "separate": "去人聲", "export": "輸出", "align": "對時間"}
 
@@ -19,6 +19,8 @@ def main():
     ap = argparse.ArgumentParser(description="一首歌 → 有人聲／無人聲音檔與對好時間的歌詞")
     ap.add_argument("source", help="YouTube 網址、歌名，或電腦裡的音檔")
     ap.add_argument("--level", choices=list(LEVELS), default="standard", help="精細度")
+    ap.add_argument("--remove", choices=list(REMOVE), default="all",
+                    help="all 全部人聲、lead 只去主唱、male 只去男聲、female 只去女聲")
     ap.add_argument("--format", choices=["mp3", "m4a"], default="mp3")
     ap.add_argument("--out", default=paths.default_output())
     ap.add_argument("--title", default="", help="歌名（不填就從影片標題判斷）")
@@ -43,7 +45,7 @@ def main():
             print(ev["log"], flush=True)
     try:
         with open(os.path.join(work, "job.json"), "w", encoding="utf-8") as f:
-            json.dump(dict(mode="full", source=src, level=a.level, out=os.path.abspath(a.out), title=a.title,
+            json.dump(dict(mode="full", source=src, level=a.level, remove=a.remove, out=os.path.abspath(a.out), title=a.title,
                            artist=a.artist, format=a.format, lyrics_text=text, no_lyrics=a.no_lyrics), f)
         s = Job(work, emit).run()
         for p in s["files"].values():

@@ -1,7 +1,7 @@
-"""Mel-Band RoFormer 推論用的精簡版。
+"""Mel-Band RoFormer 與 BS-RoFormer 推論用的精簡版。
 
 改寫自 lucidrains/BS-RoFormer 與 nomadkaraoke/python-audio-separator（皆為 MIT 授權），
-只保留 KimberleyJSN/melbandroformer 權重需要的部分；參數名稱與該權重檔一致。
+只保留這個程式用到的權重需要的部分；參數名稱與權重檔一致。
 """
 import numpy as np
 import torch
@@ -78,11 +78,11 @@ class FeedForward(nn.Module):
 
 
 class Transformer(nn.Module):
-    def __init__(self, dim, depth, heads, dim_head, rotary):
+    def __init__(self, dim, depth, heads, dim_head, rotary, norm=True):
         super().__init__()
         self.layers = nn.ModuleList(nn.ModuleList([Attention(dim, heads, dim_head, rotary), FeedForward(dim)])
                                     for _ in range(depth))
-        self.norm = RMSNorm(dim)
+        self.norm = RMSNorm(dim) if norm else nn.Identity()
 
     def forward(self, x):
         for attn, ff in self.layers:
@@ -102,52 +102,86 @@ class BandSplit(nn.Module):
 
 
 class MaskEstimator(nn.Module):
-    def __init__(self, dim, sizes, mult=4):
+    def __init__(self, dim, sizes, hidden, mult=4):
         super().__init__()
         h = dim * mult
-        self.to_freqs = nn.ModuleList(
-            nn.Sequential(nn.Sequential(nn.Linear(dim, h), nn.Tanh(), nn.Linear(h, h), nn.Tanh(), nn.Linear(h, s * 2)),
-                          nn.GLU(dim=-1)) for s in sizes)
+
+        def mlp(out):
+            layers = [nn.Linear(dim, h), nn.Tanh()]
+            for _ in range(hidden - 1):
+                layers += [nn.Linear(h, h), nn.Tanh()]
+            return nn.Sequential(*layers, nn.Linear(h, out))
+        self.to_freqs = nn.ModuleList(nn.Sequential(mlp(s * 2), nn.GLU(dim=-1)) for s in sizes)
 
     def forward(self, x):
         return torch.cat([f(p) for p, f in zip(x.unbind(dim=-2), self.to_freqs)], dim=-1)
 
 
-class MelBandRoformer(nn.Module):
-    """輸入 (批次, 2, 取樣數) 的 44.1 kHz 立體聲，輸出同形狀的人聲。"""
+class _Roformer(nn.Module):
+    """輸入 (批次, 2, 取樣數) 的 44.1 kHz 立體聲，輸出 (批次, 聲部, 2, 取樣數)。"""
 
-    def __init__(self, dim=384, depth=6, heads=8, dim_head=64, n_fft=2048, hop=441, bands=60):
-        super().__init__()
-        self.n_fft, self.hop = n_fft, hop
+    def _build(self, dim, depth, stems, sizes, hidden, norm, heads, dim_head):
         t_rot, f_rot = Rotary(dim_head), Rotary(dim_head)
         self.layers = nn.ModuleList(
-            nn.ModuleList([Transformer(dim, 1, heads, dim_head, t_rot), Transformer(dim, 1, heads, dim_head, f_rot)])
-            for _ in range(depth))
-        on = mel_bands(44100, n_fft, bands)
-        idx = np.nonzero(on)[1]                         # 依頻帶順序排好的頻率編號，頻帶之間會重疊
-        self.idx = torch.from_numpy(np.stack([idx * 2, idx * 2 + 1], 1).reshape(-1))
-        self.share = torch.from_numpy(np.repeat(on.sum(0), 2).astype(np.float32))[:, None]
-        sizes = tuple(int(n) * 4 for n in on.sum(1))    # 左右聲道 × 實部虛部
+            nn.ModuleList([Transformer(dim, 1, heads, dim_head, t_rot, norm),
+                           Transformer(dim, 1, heads, dim_head, f_rot, norm)]) for _ in range(depth))
+        self.final_norm = nn.Identity() if norm else RMSNorm(dim)
         self.band_split = BandSplit(dim, sizes)
-        self.mask_estimators = nn.ModuleList([MaskEstimator(dim, sizes)])
+        self.mask_estimators = nn.ModuleList(MaskEstimator(dim, sizes, hidden) for _ in range(stems))
 
     def forward(self, audio):
         b, s, n = audio.shape
-        dev = audio.device
-        idx, win = self.idx.to(dev), torch.hann_window(self.n_fft, device=dev)
+        win = torch.hann_window(self.n_fft, device=audio.device)
         spec = torch.stft(audio.reshape(b * s, n), self.n_fft, self.hop, window=win, return_complex=True)
         f, t = spec.shape[-2:]
         # (b, f*s, t)：左右聲道在頻率軸上交錯
         spec = spec.view(b, s, f, t).transpose(1, 2).reshape(b, f * s, t)
-        x = torch.view_as_real(spec[:, idx]).transpose(1, 2).reshape(b, t, -1)
+        x = torch.view_as_real(self.pick(spec)).transpose(1, 2).reshape(b, t, -1)
         x = self.band_split(x)
         bands = x.shape[2]
         for time_tf, freq_tf in self.layers:
             x = x.transpose(1, 2).reshape(b * bands, t, -1)
             x = time_tf(x).view(b, bands, t, -1).transpose(1, 2).reshape(b * t, bands, -1)
             x = freq_tf(x).view(b, t, bands, -1)
-        mask = self.mask_estimators[0](x).view(b, t, len(idx), 2).transpose(1, 2).float().contiguous()
-        total = torch.zeros_like(spec).index_add_(1, idx, torch.view_as_complex(mask))
-        out = spec * total / self.share.to(dev)
-        out = out.view(b, f, s, t).transpose(1, 2).reshape(b * s, f, t)
-        return torch.istft(out, self.n_fft, self.hop, window=win, length=n).view(b, s, n)
+        x = self.final_norm(x)
+        outs = []
+        for est in self.mask_estimators:
+            mask = est(x).view(b, t, -1, 2).transpose(1, 2).float().contiguous()
+            out = spec * self.merge(torch.view_as_complex(mask), spec)
+            out = out.view(b, f, s, t).transpose(1, 2).reshape(b * s, f, t)
+            outs.append(torch.istft(out, self.n_fft, self.hop, window=win, length=n).view(b, s, n))
+        return torch.stack(outs, dim=1)
+
+
+class MelBandRoformer(_Roformer):
+    def __init__(self, dim=384, depth=6, stems=1, hop=441, n_fft=2048, bands=60, heads=8, dim_head=64):
+        super().__init__()
+        self.n_fft, self.hop = n_fft, hop
+        on = mel_bands(44100, n_fft, bands)
+        idx = np.nonzero(on)[1]                         # 依頻帶順序排好的頻率編號，頻帶之間會重疊
+        self.idx = torch.from_numpy(np.stack([idx * 2, idx * 2 + 1], 1).reshape(-1))
+        self.share = torch.from_numpy(np.repeat(on.sum(0), 2).astype(np.float32))[:, None]
+        sizes = tuple(int(n) * 4 for n in on.sum(1))    # 左右聲道 × 實部虛部
+        self._build(dim, depth, stems, sizes, 2, True, heads, dim_head)
+
+    def pick(self, spec):
+        return spec[:, self.idx.to(spec.device)]
+
+    def merge(self, mask, spec):
+        total = torch.zeros_like(spec).index_add_(1, self.idx.to(spec.device), mask)
+        return total / self.share.to(spec.device)
+
+
+class BSRoformer(_Roformer):
+    BANDS = (2,) * 24 + (4,) * 12 + (12,) * 8 + (24,) * 8 + (48,) * 8 + (128, 129)
+
+    def __init__(self, dim, depth, stems=1, hop=441, n_fft=2048, heads=8, dim_head=64):
+        super().__init__()
+        self.n_fft, self.hop = n_fft, hop
+        self._build(dim, depth, stems, tuple(f * 4 for f in self.BANDS), 1, False, heads, dim_head)
+
+    def pick(self, spec):
+        return spec
+
+    def merge(self, mask, spec):
+        return mask

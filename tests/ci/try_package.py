@@ -1,5 +1,5 @@
 """CI only: drive the packaged exe like the window does, with no Python/Node/ffmpeg on PATH. Uses Creative Commons songs."""
-import glob, json, os, subprocess, sys, time, urllib.parse, urllib.request
+import json, os, subprocess, sys, time, urllib.parse, urllib.request
 app, level = sys.argv[1], sys.argv[2]
 exe = os.path.join(app, "KTVGenerator.exe")
 data = os.path.abspath("ktvdata")
@@ -61,6 +61,11 @@ print("line start error: median %.2f s, within 0.3 s %.0f%%, within 1 s %.0f%%, 
 assert s["lyrics"]["status"] == "ok" and err[len(err) // 2] < 0.3
 a, b = (open(s["files"][k], encoding="utf-8").read() for k in ("lrc_vocal", "lrc_inst"))
 assert a == b and a.count("\n") >= 0.8 * len(truth)
+# 2b. the other choices of what to remove
+for mode in {"fast": ["male"], "standard": ["lead"], "fine": ["female"]}[level]:
+    m = job("去" + mode, source=s["files"]["vocal"], remove=mode, title=song["title"], artist=song["artist"])
+    print("   %s speed %.2f lyrics=%s %s" % (mode, m["speed"], m["lyrics"]["status"], os.path.basename(m["files"]["inst"])))
+    assert m["files"]["inst"] != s["files"]["inst"] and os.path.getsize(m["files"]["inst"]) > 500000
 # 3. unreadable address gives a plain message
 d = os.path.abspath("bad"); os.makedirs(d)
 json.dump(dict(mode="full", level=level, out=d, source="https://example.com/nothing", title="", artist=""), open(d + "/job.json", "w"))

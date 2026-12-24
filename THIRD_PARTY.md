@@ -1,6 +1,6 @@
 # 使用到的第三方元件
 
-程式本身附帶或在第一次使用時下載下列元件，各自依原授權使用。
+程式本身附帶或在第一次使用時下載下列元件，各自依原授權使用。模型權重都不包在下載檔裡，由程式在第一次用到時直接向原處下載。
 
 | 元件 | 用途 | 授權 |
 |---|---|---|
@@ -10,6 +10,8 @@
 | [PyTorch / torchaudio](https://pytorch.org/) | 執行模型 | BSD |
 | [Demucs](https://github.com/facebookresearch/demucs)（htdemucs_ft） | 去人聲：快速 | MIT |
 | [Mel-Band RoFormer 權重](https://huggingface.co/KimberleyJSN/melbandroformer)（Kimberley Jensen） | 去人聲：標準、精細 | MIT |
+| [Karaoke BS-RoFormer 權重](https://huggingface.co/anvuew/karaoke_bs_roformer)（anvuew） | 只去主唱 | GPL-3.0 |
+| [男女聲分離 BS-RoFormer 權重](https://github.com/nomadkaraoke/python-audio-separator/releases/tag/model-configs)（aufr33） | 只去男聲、只去女聲 | 作者沒有註明授權，僅供個人使用 |
 | [BS-RoFormer](https://github.com/lucidrains/BS-RoFormer)、[python-audio-separator](https://github.com/nomadkaraoke/python-audio-separator) | 標準、精細所用程式改寫自此 | MIT |
 | [MMS 對齊模型](https://github.com/facebookresearch/fairseq/tree/main/examples/mms) | 對歌詞時間 | CC BY-NC 4.0（不可商用） |
 | [CustomTkinter](https://github.com/TomSchimansky/CustomTkinter) | 介面 | MIT |

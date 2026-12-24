@@ -1,16 +1,19 @@
 """操作介面。實際工作都在另一個程序，這裡只負責按鈕、進度與歌詞顯示。"""
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import tkinter as tk
+import webbrowser
 from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
 
-from . import __version__, models, paths
+from . import __version__, models, paths, update
 from .paths import APP_DIR, FROZEN, JOB_DIR
 
 FONT = "Microsoft JhengHei UI" if os.name == "nt" else "Noto Sans CJK TC"
@@ -30,37 +33,69 @@ LEVEL_TEXT = {
     "standard": ("標準", "人聲去得乾淨，建議用這個"),
     "fine": ("精細", "只再好一點點，時間多一倍以上"),
 }
-STEPS = [("download", "下載歌曲"), ("lyrics", "找網路歌詞"), ("separate", "去人聲"), ("export", "輸出兩個 mp3"),
-         ("align", "對歌詞時間")]
+REMOVE_TEXT = {
+    "all": ("全部人聲", "主唱、和聲都去掉。"),
+    "lead": ("只去主唱", "後面的和聲會留在伴奏裡，比較像 KTV。"),
+    "male": ("只去男聲", "對唱用：男生的部分給你唱，女聲還在。男生音很高時會分錯。"),
+    "female": ("只去女聲", "對唱用：女生的部分給你唱，男聲還在。男生音很高時會分錯。"),
+}
+STEPS = {"download": "下載歌曲", "lyrics": "找網路歌詞", "separate": "去人聲", "export": "輸出兩個 mp3",
+         "align": "對歌詞時間"}
+STATUS = {"wait": ("等待中", MUTED), "run": ("處理中", ACCENT), "done": ("完成", OKC), "fail": ("沒做成", WARN),
+          "stop": ("已停止", WARN)}
 
 
 def minutes(sec):
     return "不到 1 分鐘" if sec < 50 else "約 %d 分鐘" % max(1, round(sec / 60))
 
 
+def find_sources(text):
+    """從貼上的文字找出每一首歌；回傳 (清單, 錯誤訊息)。一次可以貼好幾個網址。"""
+    text = text.strip()
+    if os.path.isfile(text.strip('"')):
+        return [text.strip('"')], ""
+    found = [u.strip("<>\"'，,") for u in re.findall(r"https?://[^\s，]+", text)]
+    if not found:
+        return [], "這不像網址。請貼完整的網址（https:// 開頭）。"
+    single = [u for u in dict.fromkeys(found) if not re.search(r"youtube\.com/playlist\?", u, re.I)]
+    if not single:
+        return [], "這是整份播放清單的網址，請改貼單首歌的網址，可以一次貼好幾個。"
+    return single, ""
+
+
+class Item:
+    """清單裡的一首歌。"""
+
+    def __init__(self, src, level, remove, title="", artist=""):
+        self.src, self.level, self.remove, self.title, self.artist = src, level, remove, title, artist
+        self.status, self.note, self.folder, self.state = "wait", "", None, None
+        self.name = " - ".join(x for x in (artist, title) if x) or (
+            os.path.basename(src) if os.path.isfile(src) else re.sub(r"^https?://(www\.)?", "", src))
+
+
 class App(ctk.CTk):
     def __init__(self):
         super().__init__(fg_color=BG)
         self.title("KTV 伴奏產生器 %s" % __version__)
-        self.geometry("1080x760")
-        self.minsize(940, 680)
+        self.geometry("1120x800")
+        self.minsize(980, 760)
         self.cfg = paths.load_settings()
-        self.proc = self.folder = self.state_ = None
-        self.pos = 0
-        self.mode = "full"
-        self.step = None
-        self.last = None
-        self.run_level = self.cfg.get("level", "standard")
-        self.step_began = 0.0
+        self.items, self.sel, self.cur, self.proc = [], None, None, None
+        self.pos, self.mode, self.step, self.step_began, self.p0 = 0, "full", None, 0.0, 0.0
+        self.rows = {}
+        self.names = []
         self.level = tk.StringVar(value=self.cfg.get("level", "standard"))
+        self.remove = self.cfg.get("remove", "all")
         self.out = self.cfg.get("out") or paths.default_output()
         self.f = lambda size, bold=False: ctk.CTkFont(FONT, size, "bold" if bold else "normal")
-        self.grid_columnconfigure(0, weight=0, minsize=470)
+        self.clean_jobs()
+        self.grid_columnconfigure(0, weight=0, minsize=480)
         self.grid_columnconfigure(1, weight=1)
-        self.grid_rowconfigure(0, weight=1)
+        self.grid_rowconfigure(1, weight=1)
         self.build_left()
         self.build_right()
-        self.idle()
+        self.build_update()
+        self.refresh()
         self.protocol("WM_DELETE_WINDOW", self.quit_app)
         icon = os.path.join(getattr(sys, "_MEIPASS", APP_DIR), "assets", "icon.ico")
         if os.name == "nt" and os.path.exists(icon):
@@ -88,19 +123,19 @@ class App(ctk.CTk):
 
     def build_left(self):
         left = ctk.CTkFrame(self, fg_color="transparent")
-        left.grid(row=0, column=0, sticky="nsew", padx=(18, 9), pady=16)
+        left.grid(row=1, column=0, sticky="nsew", padx=(18, 9), pady=16)
         left.grid_columnconfigure(0, weight=1)
-        left.grid_rowconfigure(3, weight=1)
+        left.grid_rowconfigure(4, weight=1)
 
         c = self.card(left)
         c.grid(row=0, column=0, sticky="ew")
         c.grid_columnconfigure(0, weight=1)
-        self.label(c, "YouTube 網址", 14, True).grid(row=0, column=0, columnspan=2, sticky="w", padx=16, pady=(12, 4))
+        self.label(c, "YouTube 網址（可以一次貼好幾個）", 14, True).grid(row=0, column=0, columnspan=2, sticky="w",
+                                                               padx=16, pady=(12, 4))
         self.entry = self.field(c, "https://www.youtube.com/watch?v=…")
         self.entry.grid(row=1, column=0, sticky="ew", padx=(16, 8))
         self.entry.bind("<Return>", lambda e: self.start())
-        self.b_paste = self.ghost(c, "貼上", self.paste, 64)
-        self.b_paste.grid(row=1, column=1, padx=(0, 16))
+        self.ghost(c, "貼上", self.paste, 64).grid(row=1, column=1, padx=(0, 16))
         row = ctk.CTkFrame(c, fg_color="transparent")
         row.grid(row=2, column=0, columnspan=2, sticky="ew", padx=16, pady=(8, 14))
         row.grid_columnconfigure((0, 1), weight=1)
@@ -108,13 +143,25 @@ class App(ctk.CTk):
         self.e_title.grid(row=0, column=0, sticky="ew", padx=(0, 4))
         self.e_artist = self.field(row, "歌手（可不填）")
         self.e_artist.grid(row=0, column=1, sticky="ew", padx=4)
-        self.b_file = self.ghost(row, "選音檔", self.pick_file, 64)
-        self.b_file.grid(row=0, column=2, padx=(4, 0))
+        self.ghost(row, "選音檔", self.pick_file, 64).grid(row=0, column=2, padx=(4, 0))
 
         c = self.card(left)
-        c.grid(row=1, column=0, sticky="ew", pady=10)
+        c.grid(row=1, column=0, sticky="ew", pady=(10, 0))
         c.grid_columnconfigure(0, weight=1)
-        self.label(c, "去人聲的精細度", 14, True).grid(row=0, column=0, sticky="w", padx=16, pady=(12, 4))
+        self.label(c, "要去掉什麼", 14, True).grid(row=0, column=0, sticky="w", padx=16, pady=(12, 4))
+        names = [t[0] for t in REMOVE_TEXT.values()]
+        self.seg = ctk.CTkSegmentedButton(c, values=names, command=self.pick_remove, height=36, font=self.f(13, True),
+                                          fg_color=BG, unselected_color=BG, unselected_hover_color=SOFT,
+                                          selected_color=ACCENT, selected_hover_color=ACCENT_DARK, text_color=TEXT,
+                                          corner_radius=8, dynamic_resizing=False)
+        self.seg.grid(row=1, column=0, sticky="ew", padx=16)
+        self.l_remove = self.label(c, "", 12, color=MUTED)
+        self.l_remove.grid(row=2, column=0, sticky="w", padx=16, pady=(4, 10))
+
+        c = self.card(left)
+        c.grid(row=2, column=0, sticky="ew", pady=10)
+        c.grid_columnconfigure(0, weight=1)
+        self.label(c, "精細度", 14, True).grid(row=0, column=0, sticky="w", padx=16, pady=(12, 4))
         self.level_rows = {}
         for i, key in enumerate(LEVEL_TEXT):
             r = ctk.CTkFrame(c, fg_color="transparent", corner_radius=8, border_width=1, border_color=LINE)
@@ -123,8 +170,8 @@ class App(ctk.CTk):
             b = ctk.CTkRadioButton(r, text=LEVEL_TEXT[key][0], variable=self.level, value=key, font=self.f(14, True),
                                    text_color=TEXT, fg_color=ACCENT, hover_color=ACCENT_DARK, border_color=MUTED,
                                    radiobutton_width=18, radiobutton_height=18, border_width_checked=5,
-                                   command=self.show_levels, width=72)
-            b.grid(row=0, column=0, padx=(12, 4), pady=9)
+                                   command=self.show_choice, width=72)
+            b.grid(row=0, column=0, padx=(12, 4), pady=8)
             d = self.label(r, LEVEL_TEXT[key][1], 12, color=MUTED)
             d.grid(row=0, column=1, sticky="w")
             t = self.label(r, "", 12, color=MUTED)
@@ -134,45 +181,65 @@ class App(ctk.CTk):
             self.level_rows[key] = (r, t, b)
 
         c = ctk.CTkFrame(left, fg_color="transparent")
-        c.grid(row=2, column=0, sticky="ew", pady=(0, 10))
+        c.grid(row=3, column=0, sticky="ew", pady=(0, 10))
         c.grid_columnconfigure(0, weight=1)
         self.l_out = self.label(c, "", 12, color=MUTED)
         self.l_out.grid(row=0, column=0, sticky="w", padx=4)
-        self.b_out = self.ghost(c, "換資料夾", self.pick_out, 80)
-        self.b_out.grid(row=0, column=1)
+        self.ghost(c, "換資料夾", self.pick_out, 92).grid(row=0, column=1)
         self.b_go = ctk.CTkButton(c, text="開始", command=self.start, height=46, font=self.f(16, True), corner_radius=10,
                                   fg_color=ACCENT, hover_color=ACCENT_DARK, text_color="#FFFFFF")
-        self.b_go.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        self.b_go.grid(row=1, column=0, sticky="ew", pady=(10, 0), padx=(0, 8))
+        self.b_stop = self.ghost(c, "停止", self.cancel, 92)
+        self.b_stop.configure(height=46)
+        self.b_stop.grid(row=1, column=1, pady=(10, 0))
 
         c = self.card(left)
-        c.grid(row=3, column=0, sticky="nsew")
-        c.grid_columnconfigure(1, weight=1)
-        self.step_rows = {}
-        for i, (key, name) in enumerate(STEPS):
-            dot = self.label(c, "○", 14, color=MUTED, width=20)
-            dot.grid(row=i, column=0, padx=(16, 6), pady=(12 if i == 0 else 1, 1))
-            nm = self.label(c, name, 13, color=MUTED)
-            nm.grid(row=i, column=1, sticky="w", pady=(12 if i == 0 else 1, 1))
-            pc = self.label(c, "", 12, color=MUTED)
-            pc.grid(row=i, column=2, padx=16, pady=(12 if i == 0 else 1, 1))
-            self.step_rows[key] = (dot, nm, pc)
+        c.grid(row=4, column=0, sticky="nsew")
+        c.grid_columnconfigure(0, weight=1)
+        self.l_step = self.label(c, "", 13, True)
+        self.l_step.grid(row=0, column=0, sticky="w", padx=16, pady=(12, 0))
+        self.l_left = self.label(c, "", 12, color=MUTED)
+        self.l_left.grid(row=0, column=1, sticky="e", padx=16, pady=(12, 0))
         self.bar = ctk.CTkProgressBar(c, height=8, progress_color=ACCENT, fg_color=LINE, corner_radius=4)
         self.bar.set(0)
-        self.bar.grid(row=9, column=0, columnspan=3, sticky="ew", padx=16, pady=(8, 4))
-        self.l_msg = self.label(c, "", 12, color=MUTED, wraplength=400)
-        self.l_msg.grid(row=10, column=0, columnspan=3, sticky="w", padx=16, pady=(0, 10))
-
-        self.show_levels()
+        self.bar.grid(row=1, column=0, columnspan=2, sticky="ew", padx=16, pady=(6, 4))
+        self.l_msg = self.label(c, "", 12, color=MUTED, wraplength=420)
+        self.l_msg.grid(row=2, column=0, columnspan=2, sticky="w", padx=16, pady=(0, 10))
+        c.grid_rowconfigure(3, weight=1)
+        self.l_ver = self.label(c, "版本 %s" % __version__, 12, color=MUTED)
+        self.l_ver.grid(row=4, column=0, sticky="w", padx=16, pady=(0, 10))
+        self.b_check = self.ghost(c, "檢查更新", lambda: self.check_update(True), 80)
+        self.b_check.configure(height=28, font=self.f(12))
+        self.b_check.grid(row=4, column=1, padx=16, pady=(0, 10))
+        self.show_choice()
         self.show_out()
 
     def build_right(self):
-        c = self.card(self)
-        c.grid(row=0, column=1, sticky="nsew", padx=(9, 18), pady=16)
+        right = ctk.CTkFrame(self, fg_color="transparent")
+        right.grid(row=1, column=1, sticky="nsew", padx=(9, 18), pady=16)
+        right.grid_columnconfigure(0, weight=1)
+        right.grid_rowconfigure(1, weight=1)
+
+        c = self.card(right)
+        c.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        c.grid_columnconfigure(0, weight=1)
+        self.l_list = self.label(c, "清單", 14, True)
+        self.l_list.grid(row=0, column=0, sticky="w", padx=16, pady=(10, 2))
+        self.b_clear = self.ghost(c, "清掉做完的", self.clear_done, 92)
+        self.b_clear.configure(height=28, font=self.f(12))
+        self.b_clear.grid(row=0, column=1, padx=16, pady=(10, 2))
+        self.list = ctk.CTkScrollableFrame(c, height=176, fg_color="transparent", corner_radius=0)
+        self.list.grid(row=1, column=0, columnspan=2, sticky="ew", padx=6, pady=(0, 8))
+        self.list.grid_columnconfigure(0, weight=1)
+        self.l_empty = self.label(self.list, "貼上網址按「開始」，歌會排在這裡一首一首做。", 12, color=MUTED)
+
+        c = self.card(right)
+        c.grid(row=1, column=0, sticky="nsew")
         c.grid_columnconfigure(0, weight=1)
         c.grid_rowconfigure(3, weight=1)
         self.l_song = self.label(c, "歌詞", 16, True)
         self.l_song.grid(row=0, column=0, sticky="w", padx=16, pady=(12, 0))
-        self.l_lyr = self.label(c, "做好後，對好時間的歌詞會出現在這裡。", 12, color=MUTED, wraplength=500)
+        self.l_lyr = self.label(c, "", 12, color=MUTED, wraplength=520)
         self.l_lyr.grid(row=1, column=0, sticky="w", padx=16, pady=(0, 8))
         row = ctk.CTkFrame(c, fg_color="transparent")
         row.grid(row=2, column=0, sticky="ew", padx=16, pady=(0, 8))
@@ -195,33 +262,158 @@ class App(ctk.CTk):
         row.grid_columnconfigure((0, 1, 2), weight=1)
         self.b_play1 = self.ghost(row, "播放有人聲", lambda: self.open_file("vocal"))
         self.b_play1.grid(row=0, column=0, sticky="ew", padx=(0, 4))
-        self.b_play2 = self.ghost(row, "播放無人聲", lambda: self.open_file("inst"))
+        self.b_play2 = self.ghost(row, "播放伴奏", lambda: self.open_file("inst"))
         self.b_play2.grid(row=0, column=1, sticky="ew", padx=4)
-        self.b_folder = self.ghost(row, "打開資料夾", self.open_folder)
-        self.b_folder.grid(row=0, column=2, sticky="ew", padx=(4, 0))
+        self.ghost(row, "打開資料夾", self.open_folder).grid(row=0, column=2, sticky="ew", padx=(4, 0))
 
-    # ---------- 小動作 ----------
+    # ---------- 更新 ----------
+
+    def build_update(self):
+        """有新版時才出現在最上面的一條。"""
+        c = self.bar_new = ctk.CTkFrame(self, fg_color=SOFT, corner_radius=12, border_width=1, border_color=ACCENT)
+        c.grid_columnconfigure(0, weight=1)
+        self.l_new = self.label(c, "", 13, True, wraplength=820)
+        self.l_new.grid(row=0, column=0, sticky="w", padx=16, pady=10)
+        self.b_new = ctk.CTkButton(c, text="更新", height=32, width=110, font=self.f(13, True), corner_radius=8,
+                                   fg_color=ACCENT, hover_color=ACCENT_DARK, text_color="#FFFFFF")
+        self.b_new.grid(row=0, column=1, padx=(8, 6))
+        ctk.CTkButton(c, text="✕", width=28, height=28, font=self.f(12), fg_color="transparent", hover_color=LINE,
+                      text_color=MUTED, command=self.bar_new.grid_forget).grid(row=0, column=2, padx=(0, 10))
+        self.up_state = "idle"              # idle → checking → found → loading → ready
+        self.plan = None
+        if update.available():
+            threading.Thread(target=update.tidy, daemon=True).start()
+            self.after(1500, self.check_update)
+
+    def show_update(self, text, button=None, cmd=None):
+        self.l_new.configure(text=text)
+        if button:
+            self.b_new.configure(text=button, command=cmd)
+            self.b_new.grid(row=0, column=1, padx=(8, 6))
+        else:
+            self.b_new.grid_forget()
+        self.bar_new.grid(row=0, column=0, columnspan=2, sticky="ew", padx=18, pady=(16, 0))
+
+    def background(self, work, done):
+        """在旁邊的執行緒做事，做完回到介面呼叫 done(結果, 錯誤訊息)。"""
+        box = []
+
+        def go():
+            try:
+                box.append((work(), ""))
+            except paths.UserError as e:
+                box.append((None, str(e)))
+            except Exception as e:
+                box.append((None, "連不上更新網站，請確認網路後再試。（%s）" % e))
+
+        def wait():
+            if box:
+                done(*box[0])
+            else:
+                self.after(200, wait)
+        threading.Thread(target=go, daemon=True).start()
+        wait()
+
+    def check_update(self, asked=False):
+        if not update.available():
+            self.l_ver.configure(text="版本 %s（從原始碼執行，不能自動更新）" % __version__)
+            return
+        if self.up_state != "idle":
+            return
+        self.up_state = "checking"
+        if asked:
+            self.l_ver.configure(text="版本 %s・檢查中…" % __version__)
+
+        def done(plan, err):
+            self.up_state = "idle"
+            if plan:
+                self.plan = plan
+                self.offer_update()
+            elif err and "下載頁" in err:
+                self.show_update(err, "打開下載頁", lambda: webbrowser.open(update.PAGE))
+            if asked or plan:
+                self.l_ver.configure(text="版本 %s・%s" % (__version__, "有新版" if plan else err and "檢查不到" or "已經是最新版"))
+        self.background(update.check, done)
+
+    def offer_update(self):
+        p = self.plan
+        self.up_state = "idle"
+        self.show_update("有新版 %s，只要下載 %s。%s" % (p.version, size(max(1, p.size / 1e6)), p.notes.split("\n")[0]),
+                         "更新", self.load_update)
+
+    def load_update(self):
+        if self.up_state != "idle":
+            return
+        self.up_state, at = "loading", [0.0]
+
+        def tick():
+            if self.up_state == "loading":
+                self.l_new.configure(text="正在下載新版 %s… %d%%　可以繼續用，還沒換檔。" % (self.plan.version, at[0] * 100))
+                self.after(300, tick)
+
+        def done(_, err):
+            self.up_state = "idle" if err else "ready"
+            if err:
+                self.show_update(err, "再試一次", self.load_update)
+            else:
+                self.show_update("新版 %s 已下載並核對完成。重新開啟就會換上，歌曲、設定和模型都會留著。" % self.plan.version,
+                                 "換上並重開", self.finish_update)
+        self.show_update("")
+        tick()
+        self.background(lambda: update.download(self.plan, lambda x: at.__setitem__(0, x)), done)
+
+    def finish_update(self):
+        if self.proc:
+            self.show_update("清單還在處理。等做完或按「停止」後，再按一次。", "換上並重開", self.finish_update)
+            return
+        try:
+            update.install(self.plan)
+        except paths.UserError as e:
+            self.show_update(str(e), "再試一次", self.finish_update)
+            return
+        update.restart()
+        self.destroy()
+
+    # ---------- 選項 ----------
 
     def tone(self, color):
         return color[1] if ctk.get_appearance_mode() == "Dark" else color[0]
 
     def set_level(self, key):
-        if not self.proc:
-            self.level.set(key)
-            self.show_levels()
+        from . import separate
+        if key not in separate.levels(self.remove):
+            return
+        self.level.set(key)
+        self.show_choice()
 
-    def show_levels(self):
-        from .separate import LEVELS
-        speeds = self.cfg.get("speed", {})
-        for key, (row, t, _) in self.level_rows.items():
+    def set_remove(self, key):
+        self.remove = key
+        self.show_choice()
+
+    def pick_remove(self, name):
+        self.set_remove(next(k for k, t in REMOVE_TEXT.items() if t[0] == name))
+
+    def show_choice(self):
+        from . import separate
+        self.seg.set(REMOVE_TEXT[self.remove][0])
+        for t in REMOVE_TEXT.values():      # 選到的字用白色，其他跟著主題
+            self.seg._buttons_dict[t[0]].configure(
+                text_color="#FFFFFF" if t is REMOVE_TEXT[self.remove] else TEXT)
+        self.l_remove.configure(text=REMOVE_TEXT[self.remove][1])
+        can = separate.levels(self.remove)
+        if self.level.get() not in can:
+            self.level.set("standard")
+        speeds = self.cfg.get("speeds", {})
+        for key, (row, t, b) in self.level_rows.items():
             on = self.level.get() == key
+            b.configure(state="normal" if key in can else "disabled")
             row.configure(border_color=ACCENT if on else LINE, fg_color=SOFT if on else "transparent")
-            sec = speeds.get(key, LEVELS[key]["sec_per_sec"]) * 240
-            t.configure(text="4 分鐘的歌" + minutes(sec))
-        need = self.level.get()
-        todo = sum(models.MODELS[m][1] for m in (LEVELS[need]["model"], "mms_fa") if not models.have(m))
-        if not self.proc and self.state_ is None:
-            self.say("第一次使用會先下載 %s 的模型，只下載一次。" % size(todo) if todo else "")
+            sec = speeds.get(key + "/" + self.remove, separate.estimate(key, self.remove)) * 240
+            t.configure(text="4 分鐘的歌" + minutes(sec) if key in can else "只去主唱沒有這一級")
+        todo = sum(models.MODELS[m][1] for m in separate.needed(self.level.get(), self.remove) + ["mms_fa"]
+                   if not models.have(m))
+        if not self.proc:
+            self.say("這個選項第一次用會先下載 %s 的模型，只下載一次。" % size(todo) if todo else "")
 
     def show_out(self):
         s = self.out if len(self.out) < 46 else "…" + self.out[-44:]
@@ -229,10 +421,12 @@ class App(ctk.CTk):
 
     def paste(self):
         try:
-            s = self.clipboard_get().strip()
+            s = self.clipboard_get()
         except tk.TclError:
             return
-        self.set_entry(self.entry, s)
+        old = self.entry.get().strip()
+        new = " ".join(s.split())
+        self.set_entry(self.entry, old + " " + new if old and new.startswith("http") and new not in old else new)
 
     def set_entry(self, e, s):
         e.delete(0, "end")
@@ -240,10 +434,12 @@ class App(ctk.CTk):
             e.insert(0, s)
 
     def pick_file(self):
-        p = filedialog.askopenfilename(title="選一首歌", filetypes=[
+        ps = filedialog.askopenfilenames(title="選歌，可以一次選好幾首", filetypes=[
             ("音樂與影片", "*.mp3 *.m4a *.wav *.flac *.aac *.ogg *.opus *.wma *.mp4 *.mkv *.webm"), ("所有檔案", "*.*")])
-        if p:
-            self.set_entry(self.entry, os.path.normpath(p))
+        if len(ps) == 1:
+            self.set_entry(self.entry, os.path.normpath(ps[0]))
+        elif ps:
+            self.add([os.path.normpath(p) for p in ps])
 
     def pick_out(self):
         p = filedialog.askdirectory(title="檔案要存到哪裡", initialdir=self.out if os.path.isdir(self.out) else None)
@@ -261,13 +457,13 @@ class App(ctk.CTk):
             subprocess.Popen(["xdg-open", p])
 
     def open_file(self, key):
-        if self.state_ and self.state_["files"].get(key):
-            self.open_path(self.state_["files"][key])
+        p = ((self.sel and self.sel.state or {}).get("files") or {}).get(key)
+        if p:
+            self.open_path(p)
 
     def open_folder(self):
         os.makedirs(self.out, exist_ok=True)
-        files = (self.state_ or {}).get("files") or {}
-        p = files.get("inst")
+        p = ((self.sel and self.sel.state or {}).get("files") or {}).get("inst")
         if p and os.name == "nt" and os.path.exists(p):
             subprocess.Popen('explorer /select,"%s"' % p)
         else:
@@ -276,88 +472,152 @@ class App(ctk.CTk):
     def say(self, text, color=MUTED):
         self.l_msg.configure(text=text, text_color=color)
 
+    # ---------- 清單 ----------
+
+    def add(self, sources, title="", artist=""):
+        new = [Item(s, self.level.get(), self.remove, title, artist) for s in sources]
+        self.items += new
+        paths.save_settings(level=self.level.get(), remove=self.remove)
+        if self.sel is None:
+            self.sel = new[0]
+        self.refresh()
+        return new
+
+    def drop(self, it):
+        if it is self.cur and self.proc:
+            self.kill()
+            it.status, it.note = "stop", ""
+            self.after(10, self.next)
+        self.items.remove(it)
+        if self.sel is it:
+            self.sel = self.cur if self.cur in self.items else (self.items[-1] if self.items else None)
+        self.refresh()
+
+    def clear_done(self):
+        self.items = [i for i in self.items if i.status != "done"]
+        if self.sel not in self.items:
+            self.sel = self.cur if self.cur in self.items else (self.items[0] if self.items else None)
+        self.refresh()
+
+    def select(self, it):
+        self.sel = it
+        self.refresh()
+
+    def refresh(self):
+        """依目前狀態重畫清單、歌詞與按鈕。"""
+        for it in [i for i in self.rows if i not in self.items]:
+            self.rows.pop(it)[0].destroy()
+        for n, it in enumerate(self.items):
+            if it not in self.rows:
+                r = ctk.CTkFrame(self.list, fg_color="transparent", corner_radius=8)
+                r.grid_columnconfigure(0, weight=1)
+                a = self.label(r, "", 13)
+                a.grid(row=0, column=0, sticky="w", padx=(10, 4), pady=5)
+                b = self.label(r, "", 12, color=MUTED)
+                b.grid(row=0, column=1, padx=4)
+                x = ctk.CTkButton(r, text="✕", width=28, height=26, font=self.f(12), fg_color="transparent",
+                                  hover_color=LINE, text_color=MUTED, command=lambda i=it: self.drop(i))
+                x.grid(row=0, column=2, padx=(0, 6))
+                for w in (r, a, b):
+                    w.bind("<Button-1>", lambda e, i=it: self.select(i))
+                self.rows[it] = (r, a, b)
+            r, a, b = self.rows[it]
+            r.grid(row=n, column=0, sticky="ew", pady=1)
+            r.configure(fg_color=SOFT if it is self.sel else "transparent")
+            a.configure(text=it.name if len(it.name) < 34 else it.name[:33] + "…")
+            b.configure(text="%s・%s・%s" % (REMOVE_TEXT[it.remove][0], LEVEL_TEXT[it.level][0], STATUS[it.status][0]),
+                        text_color=STATUS[it.status][1])
+        if self.items:
+            self.l_empty.grid_forget()
+        else:
+            self.l_empty.grid(row=0, column=0, sticky="w", padx=10, pady=6)
+        n = {k: sum(i.status == k for i in self.items) for k in STATUS}
+        self.l_list.configure(text="清單" + ("　%d 首，完成 %d" % (len(self.items), n["done"]) if self.items else ""))
+        self.b_clear.configure(state="normal" if n["done"] else "disabled")
+        self.b_go.configure(text="加到清單" if self.proc else "開始")
+        self.b_stop.configure(state="normal" if self.proc else "disabled")
+        self.show_result()
+
     # ---------- 執行 ----------
 
-    def idle(self):
-        self.b_go.configure(text="開始", fg_color=ACCENT, hover_color=ACCENT_DARK, command=self.start)
-        for b in (self.b_paste, self.b_file, self.b_out):
-            b.configure(state="normal")
-        done = bool(self.state_ and self.state_.get("files"))
-        for b in (self.b_again, self.b_own, self.b_play1, self.b_play2):
-            b.configure(state="normal" if done else "disabled")
-        has = bool(done and self.state_.get("candidates"))
-        self.pick_lyr.configure(state="normal" if has else "disabled")
-
-    def busy(self):
-        self.b_go.configure(text="取消", fg_color=MUTED, hover_color=TEXT, command=self.cancel)
-        for b in (self.b_paste, self.b_file, self.b_out, self.b_again, self.b_own, self.b_play1, self.b_play2,
-                  self.pick_lyr):
-            b.configure(state="disabled")
-
     def start(self):
-        src = self.entry.get().strip()
+        text = self.entry.get().strip()
+        if text:
+            found, bad = find_sources(text)
+            if bad:
+                self.say(bad, WARN)
+                return
+            one = len(found) == 1
+            self.add(found, self.e_title.get().strip() if one else "", self.e_artist.get().strip() if one else "")
+            for e, hint in ((self.entry, None), (self.e_title, "歌名（可不填）"), (self.e_artist, "歌手（可不填）")):
+                self.set_entry(e, "")
+                if hint:
+                    e.configure(placeholder_text=hint)
+        elif not self.proc and not any(i.status == "wait" for i in self.items):
+            again = [i for i in self.items if i.status in ("fail", "stop")]
+            if not again:
+                self.say("請先貼上 YouTube 網址，或選一個音檔。", WARN)
+                self.entry.focus_set()
+                return
+            for i in again:                 # 沒做成的再試一次
+                i.status, i.note = "wait", ""
+        if not self.proc:
+            self.next()
+
+    def next(self):
+        """做清單裡的下一首；都做完就收工。"""
         if self.proc:
             return
-        if not src:
-            self.say("請先貼上 YouTube 網址，或選一個音檔。", WARN)
-            self.entry.focus_set()
+        it = next((i for i in self.items if i.status == "wait"), None)
+        if it is None:
+            self.cur = None
+            awake(False)
+            done, bad = (sum(i.status in k for i in self.items) for k in (("done",), ("fail", "stop")))
+            self.l_step.configure(text="")
+            self.l_left.configure(text="")
+            if done or bad:
+                self.say("全部做完：%d 首完成%s。" % (done, "，%d 首沒做成，點它看原因，按「開始」會重試" % bad if bad else ""),
+                         WARN if bad else OKC)
+            self.refresh()
             return
-        if not os.path.isfile(src.strip('"')) and not src.lower().startswith(("http://", "https://")):
-            self.say("這不像網址。請貼完整的網址（https:// 開頭）。", WARN)
-            return
-        names = (self.e_title.get().strip(), self.e_artist.get().strip())
-        if self.last and self.last[0] != src and self.last[1] == names and any(names):
-            for e, hint in ((self.e_title, "歌名（可不填）"), (self.e_artist, "歌手（可不填）")):
-                self.set_entry(e, "")       # 換了一首歌，上一首填的歌名不能沿用
-                e.configure(placeholder_text=hint)
-            names = ("", "")
-        self.last = (src, names)
-        paths.save_settings(level=self.level.get())
-        self.clean_jobs()
-        self.folder = os.path.join(JOB_DIR, time.strftime("%Y%m%d-%H%M%S"))
-        os.makedirs(self.folder, exist_ok=True)
-        self.state_ = None
-        self.l_song.configure(text="歌詞")
-        self.l_lyr.configure(text="處理中…", text_color=MUTED)
-        self.fill([])
-        self.run_level = self.level.get()       # 處理途中改選精細度，不影響這一次
-        self.launch("full", source=src, level=self.run_level, out=self.out, title=names[0], artist=names[1])
+        if self.sel is None or self.sel is self.cur or self.sel.status == "wait":
+            self.sel = it
+        it.status, it.state = "run", None
+        it.folder = os.path.join(JOB_DIR, time.strftime("%Y%m%d-%H%M%S-") + "%03d" % (int(time.time() * 1000) % 1000))
+        os.makedirs(it.folder, exist_ok=True)
+        self.launch(it, "full", source=it.src, level=it.level, remove=it.remove, out=self.out, title=it.title,
+                    artist=it.artist)
 
-    def launch(self, mode, **job):
-        self.mode = mode
-        base = {"source": "", "level": self.level.get(), "out": self.out}
+    def launch(self, it, mode, **job):
+        self.cur, self.mode = it, mode
+        base = {}
+        path = os.path.join(it.folder, "job.json")
         if mode == "lyrics":
-            with open(os.path.join(self.folder, "job.json"), encoding="utf-8") as f:
+            with open(path, encoding="utf-8") as f:
                 base = json.load(f)
             for k in ("choice", "lyrics_text", "research"):
                 base.pop(k, None)
         base.update(job, mode=mode)
-        with open(os.path.join(self.folder, "job.json"), "w", encoding="utf-8") as f:
+        with open(path, "w", encoding="utf-8") as f:
             json.dump(base, f, ensure_ascii=False)
-        ev = os.path.join(self.folder, "events.jsonl")
-        open(ev, "w").close()
+        open(os.path.join(it.folder, "events.jsonl"), "w").close()
         self.pos, self.step = 0, None
-        for key, (dot, nm, pc) in self.step_rows.items():
-            skip = mode == "lyrics" and key not in ("align", "lyrics") or mode == "lyrics" and key == "lyrics" \
-                and not job.get("research")
-            dot.configure(text="–" if skip else "○", text_color=MUTED)
-            nm.configure(text_color=MUTED)
-            pc.configure(text="")
         self.bar.set(0)
         self.say("")
         cmd = [sys.executable] if FROZEN else [sys.executable, os.path.join(APP_DIR, "KTVGenerator.py")]
         flags = {"creationflags": 0x08000000 | 0x00004000} if os.name == "nt" else {}  # 不開黑視窗、讓出電腦
-        self.proc = subprocess.Popen(cmd + ["--worker", self.folder], stdin=subprocess.DEVNULL,
-                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=self.folder, **flags)
-        self.busy()
-        self.after(150, self.poll)
+        self.proc = subprocess.Popen(cmd + ["--worker", it.folder], stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=it.folder, **flags)
+        awake(True)
+        self.refresh()
+        self.after(150, self.poll, self.proc)
 
-    def poll(self):
-        if not self.proc:
+    def poll(self, proc):
+        if proc is not self.proc:           # 已經停止或換下一首
             return
-        ended = self.proc.poll() is not None
+        ended = proc.poll() is not None
         try:
-            with open(os.path.join(self.folder, "events.jsonl"), encoding="utf-8") as f:
+            with open(os.path.join(self.cur.folder, "events.jsonl"), encoding="utf-8") as f:
                 f.seek(self.pos)
                 while True:
                     line = f.readline()
@@ -367,75 +627,78 @@ class App(ctk.CTk):
                     self.event(json.loads(line))
         except OSError:
             pass
-        if self.proc is None:
+        if proc is not self.proc:
             return
         if ended:
-            self.finish_error("背景工作意外結束了。常見原因是記憶體不夠，請關掉其他程式，或把精細度調低一級再試。")
+            self.failed("背景工作意外結束了。常見原因是記憶體不夠，請關掉其他程式，或把精細度調低一級再試。")
             return
-        self.after(150, self.poll)
+        self.after(150, self.poll, proc)
 
     def event(self, ev):
+        it = self.cur
         if "stage" in ev:
             self.on_stage(ev["stage"], ev["p"], ev.get("msg", ""))
         elif "song" in ev:
             s = ev["song"]
-            self.l_song.configure(text=" - ".join(x for x in (s["artist"], s["title"]) if x) or s["video_title"])
-        elif "files" in ev:
-            pass
+            it.name = " - ".join(x for x in (s["artist"], s["title"]) if x) or s["video_title"]
+            self.refresh()
         elif "done" in ev:
             self.proc = None
-            self.state_ = ev["done"]
-            if self.mode == "full" and self.state_.get("speed"):
-                sp = dict(self.cfg.get("speed", {}))
-                sp[self.run_level] = self.state_["speed"]
-                self.cfg["speed"] = sp
-                paths.save_settings(speed=sp)
-            for key, (dot, nm, pc) in self.step_rows.items():
-                if dot.cget("text") != "–":
-                    self.mark(key, not (key == "align" and self.state_["lyrics"]["status"] == "none"
-                                        or key == "lyrics" and self.mode == "full" and not self.state_["candidates"]))
+            it.state, it.status, it.note = ev["done"], "done", ""
+            it.name = " - ".join(x for x in (it.state["artist"], it.state["title"]) if x) or it.state["name"]
+            if self.mode == "full" and it.state.get("speed"):
+                sp = dict(self.cfg.get("speeds", {}))
+                sp[it.level + "/" + it.remove] = it.state["speed"]
+                self.cfg["speeds"] = sp
+                paths.save_settings(speeds=sp)
             self.bar.set(1)
-            self.show_result()
-            self.show_levels()
-            self.idle()
+            self.show_choice()
+            self.next()
         elif "error" in ev:
-            self.finish_error(ev["error"])
-
-    def mark(self, key, ok):
-        dot, nm, pc = self.step_rows[key]
-        dot.configure(text="✓" if ok else "✕", text_color=OKC if ok else WARN)
-        nm.configure(text_color=TEXT)
-        pc.configure(text="")
+            self.failed(ev["error"])
 
     def on_stage(self, key, p, msg):
         if key != self.step:
-            if self.step and self.step != key:
-                self.mark(self.step, True)
             self.step, self.step_began, self.p0 = key, time.time(), p
-            dot, nm, _ = self.step_rows[key]
-            dot.configure(text="●", text_color=ACCENT)
-            nm.configure(text_color=TEXT)
+        self.l_step.configure(text=STEPS[key])
         self.bar.set(p)
         if p <= 0:
             self.step_began, self.p0 = time.time(), 0
-        left = ""
+        left = "%d%%" % (p * 100) if p > 0 else ""
         spent = time.time() - self.step_began
         if p - self.p0 > 0.04 and spent > 4 and p < 1:
-            left = "，剩" + minutes(spent * (1 - p) / (p - self.p0))
-        self.step_rows[key][2].configure(text="%d%%%s" % (p * 100, left) if p > 0 else "")
-        self.say(msg)
+            left += "，剩" + minutes(spent * (1 - p) / (p - self.p0))
+        self.l_left.configure(text=left)
+        self.say(msg or self.cur.name)
 
-    def finish_error(self, text):
+    def failed(self, text):
+        """這一首沒做成：記下原因，繼續下一首。"""
         self.proc = None
-        if self.step:
-            self.mark(self.step, False)
-        self.say(text, WARN)
-        self.l_lyr.configure(text="這次沒有做完。" if self.mode == "full" else "歌詞沒有更新。", text_color=WARN)
-        self.idle()
+        it = self.cur
+        if self.mode == "lyrics":
+            it.status = "done"
+            self.next()
+            self.say("歌詞沒有更新。" + text, WARN)
+            return
+        it.status, it.note = "fail", text
+        only = len(self.items) == 1
+        self.next()
+        if only:
+            self.say(text, WARN)
 
     def cancel(self):
+        """停止目前這首，後面的先不做；按「開始」會接著做。"""
+        it = self.cur
         self.kill()
-        self.finish_error("已取消。")
+        awake(False)
+        if it:
+            it.status, it.note = ("done", "") if self.mode == "lyrics" else ("stop", "你按了停止。")
+        self.cur = None
+        self.l_step.configure(text="")
+        self.l_left.configure(text="")
+        self.bar.set(0)
+        self.say("已停止。按「開始」會接著做清單裡剩下的。", WARN)
+        self.refresh()
 
     def kill(self):
         p, self.proc = self.proc, None
@@ -448,19 +711,27 @@ class App(ctk.CTk):
             p.kill()
         p.wait()
 
-    def clean_jobs(self, keep=2):
-        """只留最近幾首的暫存檔（換歌詞時要用），其餘刪掉。"""
+    def clean_jobs(self):
+        """開程式時清掉以前留下的暫存檔。"""
         try:
-            old = sorted(d for d in os.listdir(JOB_DIR) if len(d) == 15 and d[8] == "-")[:-keep]
+            old = [d for d in os.listdir(JOB_DIR) if re.fullmatch(r"\d{8}-\d{6}(-\d{3})?", d)]
         except OSError:
             return
         for d in old:
-            shutil.rmtree(os.path.join(JOB_DIR, d), ignore_errors=True)
+            d = os.path.join(JOB_DIR, d)
+            try:                            # 兩小時內還有動靜的，可能是另一個開著的視窗正在用
+                busy = time.time() - max(e.stat().st_mtime for e in os.scandir(d)) < 7200
+            except (OSError, ValueError):
+                busy = False
+            if not busy:
+                shutil.rmtree(d, ignore_errors=True)
 
     def quit_app(self):
-        if self.proc and not messagebox.askyesno("還在處理", "這首歌還沒做完，確定要關掉嗎？"):
+        left = sum(i.status in ("wait", "run") for i in self.items) if self.proc else 0
+        if left and not messagebox.askyesno("還在處理", "還有 %d 首沒做完，確定要關掉嗎？" % left):
             return
         self.kill()
+        awake(False)
         self.destroy()
 
     # ---------- 歌詞 ----------
@@ -478,46 +749,72 @@ class App(ctk.CTk):
         b.configure(state="disabled")
 
     def show_result(self):
-        s = self.state_
+        """右邊顯示選到的那首歌。"""
+        it = self.sel
+        s = it.state if it else None
+        ok = bool(s and it.status == "done")
+        for b in (self.b_again, self.b_own):
+            b.configure(state="normal" if ok and not self.proc else "disabled")
+        for b in (self.b_play1, self.b_play2):
+            b.configure(state="normal" if ok else "disabled")
+        self.names = ["%d. %s" % (i + 1, c["label"]) for i, c in enumerate(s.get("candidates", []))] if ok else []
+        self.pick_lyr.configure(values=self.names or ["沒有其他歌詞"],
+                                state="normal" if self.names and not self.proc else "disabled")
+        self.pick_lyr.set("換另一份歌詞")
+        self.l_song.configure(text=it.name if it else "歌詞")
+        if not ok:
+            text = {None: "做好後，對好時間的歌詞會出現在這裡。", "wait": "排隊中。", "run": "處理中…"}.get(
+                it.status if it else None, it.note if it else "")
+            self.l_lyr.configure(text=text, text_color=WARN if it and it.status in ("fail", "stop") else MUTED)
+            self.fill([])
+            return
         ly = s["lyrics"]
-        self.l_song.configure(text=" - ".join(x for x in (s["artist"], s["title"]) if x) or s["name"])
-        rows = ly["rows"]
-        self.fill(rows)
-        unsure = sum(1 for r in rows if not r[2])
+        self.fill(ly["rows"])
+        unsure = sum(1 for r in ly["rows"] if not r[2])
+        color = MUTED
         if ly["status"] == "ok":
             text = "歌詞來源：%s" % ly["source"]
             if unsure:
                 text += "\n橘色的 %d 句時間比較沒把握，建議聽一下。" % unsure
-            self.l_lyr.configure(text=text, text_color=MUTED)
-            self.say("完成，檔案已經存好。", OKC)
         elif ly["status"] == "check":
-            self.l_lyr.configure(text="歌詞來源：%s\n聽不出歌詞與歌聲的對應，時間是用網路上的時間推算的，請聽一下再用。"
-                                 % ly["source"], text_color=WARN)
-            self.say("兩個 mp3 已經存好，歌詞時間請確認。", WARN)
+            text = "歌詞來源：%s\n聽不出歌詞與歌聲的對應，時間是用網路上的時間推算的，請聽一下再用。" % ly["source"]
+            color = WARN
         else:
-            self.l_lyr.configure(text=ly.get("reason", "") + "\n可以改歌名、歌手後按「重新找歌詞」，或按「自己貼歌詞」。",
-                                 text_color=WARN)
-            self.say("兩個 mp3 已經存好，這次沒有歌詞檔。", WARN)
-        self.labels = [c["label"] for c in s.get("candidates", [])]
-        self.names = ["%d. %s" % (i + 1, x) for i, x in enumerate(self.labels)]
-        self.pick_lyr.configure(values=self.names or ["沒有其他歌詞"])
+            text = ly.get("reason", "") + "\n兩個 mp3 已經存好。可以按「重新找歌詞」或「自己貼歌詞」。"
+            color = WARN
+        if self.proc:
+            text += "\n清單做完或停止後，才能換歌詞。"
+        self.l_lyr.configure(text=text, text_color=color)
         i = ly.get("index", -1)
-        self.pick_lyr.set(self.names[i] if 0 <= i < len(self.names) else "換另一份歌詞")
+        if 0 <= i < len(self.names):
+            self.pick_lyr.set(self.names[i])
 
     def choose(self, name):
-        if name in getattr(self, "names", []) and self.state_:
-            self.launch("lyrics", choice=self.names.index(name))
+        if name in self.names and not self.proc:
+            self.launch(self.sel, "lyrics", choice=self.names.index(name))
 
     def search_again(self):
+        it = self.sel
         d = Dialog(self, "重新找歌詞", "確認歌名和歌手，會重新上網找。", [
-            ("歌名", self.state_.get("title", "")), ("歌手", self.state_.get("artist", ""))])
-        if d.result and d.result[0].strip():
-            self.launch("lyrics", research=True, title=d.result[0].strip(), artist=d.result[1].strip())
+            ("歌名", it.state.get("title", "")), ("歌手", it.state.get("artist", ""))])
+        if d.result and d.result[0].strip() and not self.proc:
+            self.launch(it, "lyrics", research=True, title=d.result[0].strip(), artist=d.result[1].strip())
 
     def own_lyrics(self):
+        it = self.sel
         d = Dialog(self, "自己貼歌詞", "一行一句，照唱的順序貼上。重複唱的副歌也要重複貼。", None)
-        if d.result and d.result.strip():
-            self.launch("lyrics", lyrics_text=d.result)
+        if d.result and d.result.strip() and not self.proc:
+            self.launch(it, "lyrics", lyrics_text=d.result)
+
+
+def awake(on):
+    """處理清單時不讓電腦自己睡著（螢幕還是會關）。"""
+    if os.name == "nt":
+        try:
+            import ctypes
+            ctypes.windll.kernel32.SetThreadExecutionState(0x80000001 if on else 0x80000000)
+        except Exception:
+            pass
 
 
 class Dialog(ctk.CTkToplevel):
