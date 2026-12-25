@@ -2,7 +2,7 @@ name: build
 # 打包成 Windows 可以直接點開的程式，實際跑一首歌、實際更新一次；推上 main 且版本號是新的，就發佈到 Releases。
 on:
   push:
-    branches: [main, next]
+    branches: [main, next, gui]
     paths-ignore: ['README.md', 'assets/screenshot.png']
 permissions:
   contents: write
@@ -53,6 +53,7 @@ jobs:
     runs-on: windows-latest
     continue-on-error: ${{ github.ref != 'refs/heads/main' }}
     permissions: {contents: read}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -60,12 +61,14 @@ jobs:
       - run: pip install -q numpy==2.5.5 customtkinter==6.0.0 pillow==13.0.0 opencc-python-reimplemented==0.1.7 soundcard
       - run: choco install ffmpeg -y --no-progress | Select-Object -Last 2
       - run: tests/ci/sound.ps1
+        timeout-minutes: 4
       - run: python -W ignore tests/ci/try_player.py
       - uses: actions/upload-artifact@v4
         if: always()
         with: {name: shots-player, path: '*.png', retention-days: 3, if-no-files-found: ignore}
   try:
     needs: build
+    timeout-minutes: 75
     # 測試分支失敗不算整次失敗，才不會寄信；main 的失敗照常顯示
     continue-on-error: ${{ github.ref != 'refs/heads/main' }}
     runs-on: windows-latest
@@ -83,9 +86,11 @@ jobs:
         uses: actions/download-artifact@v4
         with: {name: parts, path: parts}
       - if: matrix.level == 'upgrade'
+        timeout-minutes: 4
+        run: src/tests/ci/sound.ps1
+      - if: matrix.level == 'upgrade'
         env: {GH_TOKEN: '${{ github.token }}'}
         run: |
-          src/tests/ci/sound.ps1
           gh release download -R ${{ github.repository }} -p KTVGenerator-Windows.zip -O old.zip
           7z x old.zip "-oC:\舊版 資料夾" | Select-Object -Last 2
           python src/tests/ci/try_upgrade.py "C:\舊版 資料夾\KTVGenerator" KTVGenerator-Windows.zip parts sound
