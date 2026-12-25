@@ -47,6 +47,7 @@ class Window(unittest.TestCase):
             f.write(FAKE)
         gui.APP_DIR = folder
         cls.app = gui.App()
+        cls.app.player.make = gui.player.Silent
 
     @classmethod
     def tearDownClass(cls):
@@ -128,6 +129,109 @@ class Window(unittest.TestCase):
         self.assertEqual([i.status for i in a.items], ["stop", "wait"])
         self.go("")                         # 接著做剩下的
         self.assertEqual([i.status for i in a.items], ["stop", "done"])
+
+    # ---- 播放與微調 ----
+
+    def song(self, name="歌 - 甲", lines="[ti:甲]\n[00:01.00]一\n[00:03.00]二\n[00:05.00]三\n"):
+        d = tempfile.mkdtemp(prefix="ktvsong")
+        for tag in ("(有人聲)", "(無人聲)"):
+            for ext, text in ((".mp3", "x"), (".lrc", lines)):
+                with open(os.path.join(d, "%s %s%s" % (name, tag, ext)), "w", encoding="utf-8") as f:
+                    f.write(text)
+        return os.path.join(d, name + " (有人聲).mp3")
+
+    def pump(self, sec=0.0, until=None):
+        t = time.time()
+        while time.time() - t < (sec or 8):
+            self.app.update()
+            if until and until():
+                return
+            time.sleep(0.01)
+        self.assertFalse(until, "等太久")
+
+    def test_play_and_adjust(self):
+        from unittest import mock
+
+        import numpy as np
+        from ktv import gui
+        a = self.app
+        path = self.song()
+        lrc = [path[:-3] + "lrc", path.replace("有人聲", "無人聲")[:-3] + "lrc"]
+        read = lambda p: open(p, encoding="utf-8").read()  # noqa: E731
+        before = read(lrc[0])
+        with mock.patch.object(gui.player, "decode", lambda p: np.zeros((8 * 44100, 2), "<i2")):
+            a.add_old([path])
+            self.assertEqual([i.status for i in a.items], ["done"])
+            a.add_old([lrc[1]])                             # 同一首不會重複加
+            self.assertEqual(len(a.items), 1)
+            a.toggle()
+            self.pump(until=lambda: a.now == 0)             # 播到第一句就標出來
+            self.assertGreaterEqual(a.player.pos(), 1.0)
+            self.assertIn("now", a.inner.tag_names("1.0"))
+            a.pick_track("伴奏")
+            self.assertEqual(a.player.track, "inst")
+            self.assertGreater(a.player.pos(), 0.9)         # 換版本時位置不變
+            a.choose_line(1)
+            self.assertAlmostEqual(a.player.pos(), 2.0, delta=0.3)
+            a.nudge(-0.5)
+            for p in lrc:
+                self.assertEqual(read(p), before.replace("00:03.00", "00:02.50"))
+                self.assertEqual(read(p + gui.lrcfile.BACKUP), before)
+            a.player.pause()
+            self.pump(until=lambda: a.player.playing)       # 改完自動再唱一次
+            self.assertAlmostEqual(a.player.pos(), 1.5, delta=0.3)
+            a.nudge(-9)                                     # 不能超過前一句
+            self.assertIn("[00:01.01]二", read(lrc[1]))
+            a.undo_edit()
+            a.follow.select()
+            a.nudge(0.5)
+            a.follow.deselect()
+            self.assertIn("[00:03.00]二\n[00:05.50]三", read(lrc[0]))
+            a.player.seek(4.0)
+            a.set_now()
+            self.assertIn("[00:04.", read(lrc[0]))
+            with mock.patch.object(gui.messagebox, "askyesno", lambda *x: True):
+                a.restore()
+            self.assertEqual([read(p) for p in lrc], [before] * 2)
+            self.assertFalse(os.path.exists(lrc[0] + gui.lrcfile.BACKUP))
+            self.assertEqual(a.l_time.cget("text"), "00:03.00")
+            a.drop(a.items[0])
+            self.assertFalse(a.player.playing)
+
+    def test_cannot_save(self):
+        from unittest import mock
+        a = self.app
+        path = self.song()
+        a.add_old([path])
+        a.sel.line = 1
+        with mock.patch("os.replace", side_effect=PermissionError("使用中")):
+            a.nudge(0.1)
+        self.assertIn("存不進", a.l_edit.cget("text"))
+        self.assertEqual(a.rows_now()[1][0], 3.0)
+
+    def test_unsung_line_and_sound_error(self):
+        from unittest import mock
+
+        import numpy as np
+        from ktv import gui
+        a = self.app
+        path = self.song()
+        a.add_old([path])
+        a.sel.state["lyrics"]["rows"].insert(2, [None, "沒唱到的", False])
+        a.sel.rev += 1
+        a.refresh()
+        bad = mock.Mock(side_effect=gui.paths.UserError("找不到可以播放聲音的裝置"))
+        with mock.patch.object(gui.player, "decode", lambda p: np.zeros((8 * 44100, 2), "<i2")):
+            with mock.patch.object(gui.player.Silent, "open", bad):
+                a.toggle()
+                self.pump(until=lambda: "找不到" in a.l_edit.cget("text"))
+            self.assertFalse(a.player.playing)
+            a.choose_line(2)
+            self.assertIn("沒聽到", a.l_edit.cget("text"))
+            a.play_at(4.0)
+            a.set_now()
+            with open(path[:-3] + "lrc", encoding="utf-8") as f:
+                self.assertRegex(f.read(), r"二\n\[00:04\.\d\d\]沒唱到的\n\[00:05")
 
     def test_update_banner(self):
         from unittest import mock

@@ -6,7 +6,7 @@ import wave
 
 import numpy as np
 
-from . import align, lyrics
+from . import align, lrcfile, lyrics
 from .paths import UserError, run, safe_name, tool
 
 SR = 44100
@@ -219,13 +219,12 @@ class Job:
         else:
             cands = s["candidates"][:5]
         s["lyrics"] = {"status": "none", "rows": [], "source": ""}
-        for key in ("lrc_vocal", "lrc_inst"):
-            old = s["files"].pop(key, None)
-            if old and os.path.exists(old):
-                os.remove(old)
+        old = [p for p in (s["files"].pop(k, None) for k in ("lrc_vocal", "lrc_inst")) if p]
         if not cands or not cands[0]["lines"]:
             s["lyrics"]["reason"] = ("歌詞網站連不上，稍後可以按「重新找歌詞」。" if s.get("search_failed")
                                      else "網路上沒找到這首歌的歌詞。")
+            for p in old:
+                lrcfile.discard(p)
             self.stage("align", 1)
             return
         self.stage("align", 0)
@@ -240,17 +239,28 @@ class Job:
                     progress=lambda x: self.stage("align", 0.85 + 0.15 * x))
         if best is None:
             s["lyrics"]["reason"] = "找到的歌詞和這首歌唱的內容對不起來，所以沒有輸出，以免給你錯的。"
+            for p in old:
+                lrcfile.discard(p)
             self.stage("align", 1)
             return
         c, times, status = best
         self.emit({"log": "選用 %s（%s）" % (c["label"], status)})
         texts = [t for _, t in c["lines"]]
         body = align.to_lrc(texts, times, s["title"], s["artist"])
+        kept = False
         for key, tag in (("lrc_vocal", VOCAL_TAG), ("lrc_inst", self.inst_tag())):
             path = self.target(tag, "lrc")
-            with open(path, "w", encoding="utf-8", newline="\n") as f:
-                f.write(body)
+            kept = lrcfile.replace(path, body) or kept
             s["files"][key] = path
+        if kept:                            # 以前調過這首的時間：兩份都用你調的
+            path = next(p for p in (s["files"]["lrc_vocal"], s["files"]["lrc_inst"]) if os.path.exists(p + lrcfile.BACKUP))
+            mine = lrcfile.rows_of(path)
+            for p in (s["files"]["lrc_vocal"], s["files"]["lrc_inst"]):
+                if p != path:
+                    lrcfile.save([p], mine)
+            mine = iter([r[0] for r in mine])
+            times = [(next(mine), 0, True) if t else None for t in times]
+            self.emit({"log": "沿用你調過的時間"})
         s["lyrics"] = dict(status=status, source=c["label"],
                            index=next((i for i, x in enumerate(s["candidates"]) if x is c), -1),
                            rows=[[round(t[0], 2) if t else None, x, bool(t and t[2])] for x, t in zip(texts, times)])
