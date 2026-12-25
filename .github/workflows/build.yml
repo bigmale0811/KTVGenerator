@@ -2,7 +2,7 @@ name: build
 # 打包成 Windows 可以直接點開的程式，實際跑一首歌、實際更新一次；推上 main 且版本號是新的，就發佈到 Releases。
 on:
   push:
-    branches: [main, next]
+    branches: [main, next, gui]
     paths-ignore: ['README.md', 'assets/screenshot.png']
 permissions:
   contents: write
@@ -48,14 +48,33 @@ jobs:
         with: {name: package, path: KTVGenerator-Windows.zip, compression-level: 0, retention-days: 3}
       - uses: actions/upload-artifact@v4
         with: {name: parts, path: parts, compression-level: 0, retention-days: 3}
+  # 播放：裝一張虛擬音效卡，把它實際播出來的聲音錄下來比對
+  player:
+    runs-on: windows-latest
+    continue-on-error: ${{ github.ref != 'refs/heads/main' }}
+    permissions: {contents: read}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12.10'}
+      - run: pip install -q numpy==2.5.5 customtkinter==6.0.0 pillow==13.0.0 opencc-python-reimplemented==0.1.7 soundcard
+      - run: choco install ffmpeg -y --no-progress | Select-Object -Last 2
+      - run: tests/ci/sound.ps1
+        timeout-minutes: 4
+      - run: python -W ignore tests/ci/try_player.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: shots-player, path: '*.png', retention-days: 3, if-no-files-found: ignore}
   try:
     needs: build
+    timeout-minutes: 75
     # 測試分支失敗不算整次失敗，才不會寄信；main 的失敗照常顯示
     continue-on-error: ${{ github.ref != 'refs/heads/main' }}
     runs-on: windows-latest
     strategy:
       fail-fast: false
-      matrix: {level: [fast, standard, fine, update]}
+      matrix: {level: [fast, standard, fine, update, upgrade]}
     steps:
       - uses: actions/checkout@v4
         with: {path: src}
@@ -63,7 +82,19 @@ jobs:
         with: {name: package}
       # 路徑刻意放中文和空白；清掉 PATH 裡的 Python、Node、ffmpeg，確認程式不靠它們
       - run: 7z x KTVGenerator-Windows.zip "-oC:\測試 資料夾" | Select-Object -Last 2
-      - if: matrix.level != 'update'
+      - if: matrix.level == 'upgrade'
+        uses: actions/download-artifact@v4
+        with: {name: parts, path: parts}
+      - if: matrix.level == 'upgrade'
+        timeout-minutes: 4
+        run: src/tests/ci/sound.ps1
+      - if: matrix.level == 'upgrade'
+        env: {GH_TOKEN: '${{ github.token }}'}
+        run: |
+          gh release download -R ${{ github.repository }} -p KTVGenerator-Windows.zip -O old.zip
+          7z x old.zip "-oC:\舊版 資料夾" | Select-Object -Last 2
+          python src/tests/ci/try_upgrade.py "C:\舊版 資料夾\KTVGenerator" KTVGenerator-Windows.zip parts sound
+      - if: matrix.level != 'update' && matrix.level != 'upgrade'
         run: python src/tests/ci/try_package.py "C:\測試 資料夾\KTVGenerator" ${{ matrix.level }}
       - if: matrix.level == 'update'
         run: python src/tests/ci/try_update.py "C:\測試 資料夾\KTVGenerator"
@@ -71,7 +102,7 @@ jobs:
         if: always()
         with: {name: 'shots-${{ matrix.level }}', path: '*.png', retention-days: 3, if-no-files-found: ignore}
   release:
-    needs: try
+    needs: [try, player]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     env: {GH_TOKEN: '${{ github.token }}'}
@@ -91,3 +122,17 @@ jobs:
           for f in parts/*.zip; do grep -qx "$(basename "$f")" have.txt || gh release upload update-files "$f"; done
           (cat packaging/whatsnew.txt; echo; cat packaging/RELEASE_NOTES.md) > notes.md
           gh release create "$v" KTVGenerator-Windows.zip manifest.json --target "$GITHUB_SHA" --latest --title "KTV 伴奏產生器 $v" --notes-file notes.md
+  # 發佈後，用上一版的程式從真的下載頁更新一次
+  live:
+    needs: release
+    runs-on: windows-latest
+    permissions: {contents: read}
+    env: {GH_TOKEN: '${{ github.token }}'}
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          $old = gh release list --exclude-pre-releases --json tagName --jq '.[1].tagName'
+          gh release download $old -p KTVGenerator-Windows.zip -O old.zip
+          gh release download -p KTVGenerator-Windows.zip -O new.zip
+          7z x old.zip "-oC:\舊版 資料夾" | Select-Object -Last 2
+          python tests/ci/try_upgrade.py "C:\舊版 資料夾\KTVGenerator" new.zip live nosound

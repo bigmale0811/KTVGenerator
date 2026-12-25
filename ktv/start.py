@@ -29,7 +29,36 @@ def selftest():
     out = {"version": __version__, "cc": lyrics.convert("听见", "s2tw")}
     for k, t in (("zh", "你好"), ("nan", "你好"), ("yue", "你好"), ("ja", "今日はいい天気"), ("other", "Café мир 사랑")):
         out[k] = romanize.romanize(t, k)
+    out["sound"] = sound()
     return out
+
+
+def sound():
+    """用附的 ffmpeg 解一段聲音，再真的送到音效裝置；沒有裝置就回報原因。"""
+    import tempfile
+    import time
+    import wave
+
+    from . import player
+    from .paths import UserError
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "a.wav")
+        with wave.open(p, "wb") as w:
+            w.setnchannels(2), w.setsampwidth(2), w.setframerate(player.SR)
+            w.writeframes(bytes(player.SR * 4))
+        x = player.decode(p)
+    if len(x) != player.SR:
+        return "解碼長度不對：%d" % len(x)
+    p = player.Player()
+    p.load({"vocal": x}, "vocal")
+    try:
+        p.play()
+        time.sleep(0.5)
+        at = p.pos()
+        p.unload()
+        return "ok" if 0.2 < at < 0.7 and not p.error else "位置不對：%.2f %s" % (at, p.error)
+    except UserError as e:
+        return str(e)
 
 
 def update():

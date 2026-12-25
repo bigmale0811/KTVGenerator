@@ -8,6 +8,7 @@ import gc
 import numpy as np
 
 from . import models, romanize
+from .lrcfile import stamp
 
 RATE = 16000
 STRIDE = 320
@@ -303,11 +304,6 @@ def shift_by_energy(vocals16k, online, limit=45.0):
         if s > best:
             best, where = s, float(d)
     return where, best / (rise.mean() + 1e-9)
-
-
-def stamp(sec):
-    cs = int(round(max(sec, 0.0) * 100))
-    return "[%02d:%02d.%02d]" % (cs // 6000, cs // 100 % 60, cs % 100)
 
 
 def to_lrc(texts, times, title="", artist=""):
