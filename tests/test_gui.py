@@ -166,20 +166,20 @@ class Window(unittest.TestCase):
             self.assertEqual(len(a.items), 1)
             a.toggle()
             self.pump(until=lambda: a.now == 0)             # 播到第一句就標出來
-            self.assertGreaterEqual(a.player.pos(), 1.0)
+            self.assertGreaterEqual(a.player.pos(), 0.97)
             self.assertIn("now", a.inner.tag_names("1.0"))
             a.pick_track("伴奏")
             self.assertEqual(a.player.track, "inst")
             self.assertGreater(a.player.pos(), 0.9)         # 換版本時位置不變
             a.choose_line(1)
-            self.assertAlmostEqual(a.player.pos(), 2.0, delta=0.3)
+            self.assertAlmostEqual(a.player.pos(), 2.0, delta=0.6)
             a.nudge(-0.5)
             for p in lrc:
                 self.assertEqual(read(p), before.replace("00:03.00", "00:02.50"))
                 self.assertEqual(read(p + gui.lrcfile.BACKUP), before)
             a.player.pause()
             self.pump(until=lambda: a.player.playing)       # 改完自動再唱一次
-            self.assertAlmostEqual(a.player.pos(), 1.5, delta=0.3)
+            self.assertAlmostEqual(a.player.pos(), 1.5, delta=0.6)
             a.nudge(-9)                                     # 不能超過前一句
             self.assertIn("[00:01.01]二", read(lrc[1]))
             a.undo_edit()

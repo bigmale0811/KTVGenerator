@@ -1003,12 +1003,15 @@ class App(ctk.CTk):
     def show_edit(self, text="", color=MUTED):
         it, rows = self.sel, self.rows_now()
         i = it.line if it and rows else None
+        if rows and self.proc and self.cur is it:           # 這首正在重對歌詞，等它好了再調
+            i, text = None, "正在重新對這首歌的時間，好了再調。"
         for w in self.edits:
             w.configure(state="normal" if i is not None else "disabled")
         self.l_time.configure(text="--:--.--" if i is None or rows[i][0] is None else clock(rows[i][0]))
-        self.b_undo.configure(state="normal" if rows and it.undo else "disabled")
+        redo = bool(self.proc and self.cur is it)
+        self.b_undo.configure(state="normal" if rows and it.undo and not redo else "disabled")
         changed = bool(rows) and any(os.path.exists(p + lrcfile.BACKUP) for p in self.lrcs())
-        self.b_orig.configure(state="normal" if changed else "disabled")
+        self.b_orig.configure(state="normal" if changed and not redo else "disabled")
         if not text and rows:
             text = ("點一句就從那裡唱。空白鍵暫停，← → 調 0.1 秒，↑ ↓ 換句。" if i is None
                     else "這句在歌裡沒聽到。聽到時按「設成現在」就會加進歌詞。" if rows[i][0] is None else
@@ -1030,6 +1033,8 @@ class App(ctk.CTk):
     def move_line(self, t):
         """把選到的那句移到 t 秒。不會超過前後句，順序才不會亂。"""
         it, rows = self.sel, self.rows_now()
+        if self.proc and self.cur is it:
+            return
         i, was = it.line, rows[it.line][0]
         before = max([r[0] + 0.01 for r in rows[:i] if r[0] is not None], default=0.0)
         after = min([r[0] - 0.01 for r in rows[i + 1:] if r[0] is not None], default=self.player.length or 1e9)
@@ -1075,7 +1080,7 @@ class App(ctk.CTk):
 
     def undo_edit(self):
         it = self.sel
-        if it and self.rows_now() and it.undo:
+        if it and self.rows_now() and it.undo and not (self.proc and self.cur is it):
             if self.store(it.undo[-1], self.rows_now()):
                 it.state["lyrics"]["rows"] = it.undo.pop()
                 self.after_edit("復原了上一個改動，也存回 .lrc 了。")
