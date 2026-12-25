@@ -103,6 +103,36 @@ class Lrc(unittest.TestCase):
         self.assertIn("[00:02.40]喔", self.read(os.path.join(self.d, "甲 (有人聲) 我調過的.lrc")))
         self.assertIsNone(lrcfile.original([p]))
 
+    def test_redo_in_pipeline(self):
+        import json
+        from unittest import mock
+
+        from ktv import pipeline
+        for n, o in (("job.json", dict(mode="full", out=self.d, source="x")),
+                     ("state.json", dict(name="甲", title="甲", artist="", duration=9, files={}))):
+            self.put(n, json.dumps(o))
+        cand = dict(label="網路", lines=[(1, "啊"), (2, "沒唱"), (3, "喔")], rank=1, duration=9, synced=True)
+        out = (cand, [(1.0, 2.0, True), None, (3.0, 4.0, False)], "ok")
+
+        def do():
+            job = pipeline.Job(self.d, lambda e: None)
+            job.state["candidates"] = [cand]
+            with mock.patch.multiple(pipeline, mono16k=lambda p: None, pick=lambda *a, **k: out), \
+                    mock.patch.object(pipeline.np, "load", lambda p: None):
+                self.put("emissions.npy")
+                job.time_lyrics()
+            return job.state
+        f = do()["files"]
+        paths_ = [f["lrc_vocal"], f["lrc_inst"]]
+        lrcfile.save(paths_, [[1.0, "啊", True], [3.3, "喔", "mine"]])
+        os.remove(paths_[1])                            # 例如這次改做另一種伴奏，那份還沒有歌詞
+        os.remove(paths_[1] + lrcfile.BACKUP)
+        s = do()
+        self.assertEqual([r[0] for r in s["lyrics"]["rows"]], [1.0, None, 3.3])
+        for p in paths_:
+            self.assertIn("[00:03.30]喔", self.read(p))
+            self.assertEqual(lrcfile.original([p])[1][0], 3.0)
+
     def test_stamp(self):
         for t in (0, 59.996, 61.005, 3599.99, 6000.5):
             self.assertAlmostEqual(lyrics.parse_lrc(lrcfile.stamp(t) + "x")[0][0], t, delta=0.006)
